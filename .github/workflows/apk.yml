@@ -7,14 +7,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Buildozer
-        uses: ArtemSBulgakov/buildozer-action@v1
-        id: buildozer
+      - uses: actions/setup-python@v5
         with:
-          workdir: NotreAgenda
-          buildozer_version: stable
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Dependances
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git zip unzip autoconf automake libtool libltdl-dev pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev autopoint gettext
+          pip install buildozer cython setuptools
+
+      - name: Compiler
+        working-directory: NotreAgenda
+        run: buildozer -v android debug
 
       - uses: actions/upload-artifact@v4
         with:
           name: NotreAgenda-apk
-          path: ${{ steps.buildozer.outputs.filename }}
+          path: NotreAgenda/bin/*.apk
