@@ -20,7 +20,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y git zip unzip autoconf automake libtool libltdl-dev pkg-config zlib1g-dev libncurses-dev cmake libffi-dev libssl-dev autopoint gettext
-          pip install buildozer cython setuptools
+          pip install buildozer==1.6.0 cython setuptools
+          F=$(python -c "import buildozer, os; print(os.path.dirname(buildozer.__file__))")/targets/android.py
+          sed -i 's/build_tools_versions.append(parse(version))$/if not parse(version).is_prerelease: &/' "$F"
 
       - name: Compiler
         working-directory: NotreAgenda
