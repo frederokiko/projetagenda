@@ -39,7 +39,17 @@ jobs:
           python -m pip install --upgrade pip
           pip install git+https://github.com/kivy/buildozer
           pip install legacy-cgi setuptools Cython==0.29.34
-                    spec = importlib.util.find_spec("buildozer")
+
+      - name: Corriger la selection Android Build Tools
+        run: |
+          python - <<'PY'
+          import importlib.util
+          from pathlib import Path
+
+          spec = importlib.util.find_spec("buildozer")
+          if spec is None or spec.origin is None:
+              raise RuntimeError("Buildozer introuvable")
+
           source = Path(spec.origin).parent / "targets" / "android.py"
 
           content = source.read_text()
@@ -76,4 +86,5 @@ jobs:
           name: NotreAgenda-APK
           path: NotreAgenda/bin/*.apk
           if-no-files-found: error
+
 
