@@ -1,4 +1,5 @@
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
+import calendar
 from pathlib import Path
 import json
 import sqlite3
@@ -9,15 +10,16 @@ from kivy.metrics import dp
 from kivy.properties import StringProperty
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.popup import Popup
+from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
 from kivy.uix.button import Button
 from kivy.uix.spinner import Spinner
 from kivy.uix.textinput import TextInput
 
 from database import Database
+from extras import add_reminder, open_route, show_calendar
 from backup import export_backup, import_backup
 from pdf_export import export_pdf
-
 KV = r"""
 #:import dp kivy.metrics.dp
 <AgendaRoot>:
@@ -42,7 +44,7 @@ KV = r"""
             valign: "middle"
             text_size: self.size
         Button:
-            text: "＋ Ajouter"
+            text: "+ Ajouter"
             size_hint_x: None
             width: dp(112)
             background_normal: ""
@@ -55,7 +57,7 @@ KV = r"""
         Spinner:
             id: view_filter
             text: "À venir"
-            values: ["Prochain jour", "Aujourd'hui", "Avant", "Tous"]
+            values: ["À venir", "Aujourd'hui", "Passés", "Tous"]
             background_normal: ""
             background_color: (0.86, 0.81, 0.94, 1)
             color: (0.2, 0.12, 0.3, 1)
@@ -63,11 +65,25 @@ KV = r"""
         Spinner:
             id: person_filter
             text: "Toutes les personnes"
-            values: ["Toutes les membres"]
+            values: ["Toutes les personnes"]
             background_normal: ""
             background_color: (0.86, 0.81, 0.94, 1)
             color: (0.2, 0.12, 0.3, 1)
             on_text: app.refresh_events()
+    BoxLayout:
+        size_hint_y: None
+        height: dp(42)
+        spacing: dp(6)
+        TextInput:
+            id: search
+            hint_text: "Rechercher..."
+            multiline: False
+            on_text: app.refresh_events()
+        Button:
+            text: "Calendrier"
+            size_hint_x: None
+            width: dp(112)
+            on_release: app.open_calendar()
     Label:
         id: summary
         text: "Vos rendez-vous et tâches"
@@ -101,12 +117,42 @@ KV = r"""
             color: (0.2, 0.12, 0.3, 1)
             on_release: app.backup_data()
         Button:
+            text: "Restaurer"
+            background_normal: ""
+            background_color: (0.78, 0.7, 0.9, 1)
+            color: (0.2, 0.12, 0.3, 1)
+            on_release: app.restore_data()
+        Button:
             text: "Exporter PDF"
             background_normal: ""
             background_color: (0.78, 0.7, 0.9, 1)
             color: (0.2, 0.12, 0.3, 1)
             on_release: app.make_pdf()
 """
+
+def nice_date(iso):
+    try:
+        d = datetime.strptime(iso, "%Y-%m-%d").date()
+    except ValueError:
+        return iso
+    delta = (d - date.today()).days
+    if delta in (0, 1):
+        return ("Aujourd'hui", "Demain")[delta]
+    days = "lun. mar. mer. jeu. ven. sam. dim.".split()
+    return f"{days[d.weekday()]} {d:%d/%m/%Y}"
+
+def next_date(iso, recurrence):
+    d = datetime.strptime(iso, "%Y-%m-%d").date()
+    if recurrence == "Quotidienne":
+        return (d + timedelta(days=1)).isoformat()
+    if recurrence == "Hebdomadaire":
+        return (d + timedelta(weeks=1)).isoformat()
+    months = {"Mensuelle": 1, "Annuelle": 12}.get(recurrence)
+    if not months:
+        return None
+    year, month = divmod(d.year * 12 + d.month - 1 + months, 12)
+    day = min(d.day, calendar.monthrange(year, month + 1)[1])
+    return date(year, month + 1, day).isoformat()
 
 class AgendaRoot(BoxLayout):
     pass
@@ -142,13 +188,17 @@ class NotreAgendaApp(App):
         rows = self.db.events()
         today = date.today().isoformat()
         if view == "À venir":
-            rows = [r for r in rows if r["event_date"] >= today and r["status"] != "Annulé"]
+            rows = [r for r in rows if r["event_date"] >= today and r["status"] not in ("Annulé", "Terminé")]
         elif view == "Aujourd'hui":
             rows = [r for r in rows if r["event_date"] == today]
         elif view == "Passés":
             rows = [r for r in rows if r["event_date"] < today]
         if person != "Toutes les personnes":
             rows = [r for r in rows if r["person"] == person]
+        query = self.root_widget.ids.search.text.strip().lower()
+        if query:
+            rows = [r for r in rows if query in
+                    f"{r['title']} {r['place']} {r['notes']} {r['category']}".lower()]
         self.root_widget.ids.summary.text = f"{len(rows)} élément(s) affiché(s)"
         if not rows:
             box.add_widget(Label(text="Aucun rendez-vous dans cette vue.", color=(.35,.28,.42,1),
@@ -163,13 +213,15 @@ class NotreAgendaApp(App):
                 card.bg = RoundedRectangle(pos=card.pos, size=card.size, radius=[12])
             card.bind(pos=lambda inst, val: setattr(inst.bg, "pos", val),
                       size=lambda inst, val: setattr(inst.bg, "size", val))
-            title = Label(text=f"{event['category_icon']}  {event['title']}",
+            title = Label(text=f"{event['category']} : {event['title']}",
                           bold=True, color=(.23,.12,.37,1), halign="left",
-                          size_hint_y=None, height=dp(28), text_size=(None,None))
-            details = Label(text=f"{event['event_date']}  •  {event['event_time']}   |   {event['person'] or 'Personne non précisée'}\n"
+                          size_hint_y=None, height=dp(28), shorten=True)
+            title.bind(size=lambda w, v: setattr(w, "text_size", v))
+            details = Label(text=f"{nice_date(event['event_date'])}  •  {event['event_time']}   |   {event['person'] or 'Personne non précisée'}\n"
                                  f"{event['place'] or 'Lieu non précisé'}   •   Priorité : {event['priority']}\n"
                                  f"{event['notes'][:90]}",
                             color=(.28,.23,.34,1), halign="left", valign="middle")
+            details.bind(size=lambda w, v: setattr(w, "text_size", v))
             actions = BoxLayout(size_hint_y=None, height=dp(32), spacing=dp(6))
             edit = Button(text="Modifier", background_normal="", background_color=(.55,.4,.75,1))
             done = Button(text="Terminer", background_normal="", background_color=(.25,.58,.42,1))
@@ -177,12 +229,25 @@ class NotreAgendaApp(App):
             edit.bind(on_release=lambda _b, e=event: self.open_event_form(e))
             done.bind(on_release=lambda _b, e=event: self.mark_done(e["id"]))
             delete.bind(on_release=lambda _b, e=event: self.delete_event(e["id"]))
+            for text, action in (("Rappel", add_reminder), ("Trajet", open_route)):
+                button = Button(text=text)
+                button.bind(on_release=lambda _b, e=event, f=action: f(e))
+                actions.add_widget(button)
             actions.add_widget(edit); actions.add_widget(done); actions.add_widget(delete)
             card.add_widget(title); card.add_widget(details); card.add_widget(actions)
             box.add_widget(card)
 
+    def open_calendar(self):
+        show_calendar(self.db.events())
+
     def mark_done(self, event_id):
+        event = next((e for e in self.db.events() if e["id"] == event_id), None)
+        if event is None or event["status"] == "Terminé":
+            return
         self.db.update_status(event_id, "Terminé")
+        following = next_date(event["event_date"], event["recurrence"])
+        if following:
+            self.db.add_event(dict(event, event_date=following))
         self.refresh_events()
 
     def delete_event(self, event_id):
@@ -199,7 +264,10 @@ class NotreAgendaApp(App):
 
     def open_event_form(self, event=None):
         editing = event is not None
-        form = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(10))
+        form = BoxLayout(orientation="vertical", spacing=dp(6), padding=dp(10), size_hint_y=None)
+        form.bind(minimum_height=form.setter("height"))
+        scroll = ScrollView(do_scroll_x=False)
+        scroll.add_widget(form)
         fields = {}
         def add_field(key, hint, default=""):
             widget = TextInput(text=str(default or ""), hint_text=hint, multiline=False,
@@ -230,22 +298,26 @@ class NotreAgendaApp(App):
         for label, widget in [("Personne", person_spinner), ("Catégorie", category_spinner),
                               ("Priorité", priority_spinner), ("Récurrence", recurrence_spinner),
                               ("Checklist", checklist)]:
-            form.add_widget(Label(text=label, size_hint_y=None, height=dp(20),
-                                  color=(.3,.2,.4,1), halign="left"))
+            form.add_widget(Label(text=label, size_hint_y=None, height=dp(20)))
             form.add_widget(widget)
         buttons = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         save = Button(text="Enregistrer", background_normal="", background_color=(.42,.25,.68,1))
         cancel = Button(text="Annuler")
         buttons.add_widget(save); buttons.add_widget(cancel); form.add_widget(buttons)
         popup = Popup(title="Modifier le rendez-vous" if editing else "Nouveau rendez-vous",
-                      content=form, size_hint=(.94,.92), auto_dismiss=False)
+                      content=scroll, size_hint=(.94,.92), auto_dismiss=False)
         def do_save(*_):
             try:
-                datetime.strptime(fields["event_date"].text.strip(), "%Y-%m-%d")
-                datetime.strptime(fields["event_time"].text.strip(), "%H:%M")
+                try:
+                    day = datetime.strptime(fields["event_date"].text.strip(), "%Y-%m-%d")
+                    hour = datetime.strptime(fields["event_time"].text.strip(), "%H:%M")
+                except ValueError:
+                    raise ValueError("Date : AAAA-MM-JJ, heure : HH:MM.")
                 if not fields["title"].text.strip():
                     raise ValueError("L'intitulé est obligatoire.")
                 payload = {k: v.text.strip() for k,v in fields.items()}
+                payload.update(event_date=day.strftime("%Y-%m-%d"),
+                               event_time=hour.strftime("%H:%M"))
                 payload.update(person=person_spinner.text, category=category_spinner.text,
                                priority=priority_spinner.text, recurrence=recurrence_spinner.text,
                                checklist=checklist.text.strip())
@@ -286,6 +358,35 @@ class NotreAgendaApp(App):
         path = str(Path(self.user_data_dir) / "notre_agenda_backup.json")
         export_backup(self.db, path)
         self.popup_message("Sauvegarde créée", f"Fichier :\n{path}\n\nCopie ce fichier dans un endroit sûr.")
+
+    def restore_data(self):
+        path = Path(self.user_data_dir) / "notre_agenda_backup.json"
+        if not path.exists():
+            self.popup_message("Restauration", "Aucune sauvegarde trouvée.")
+            return
+        content = BoxLayout(orientation="vertical", spacing=dp(10), padding=dp(10))
+        content.add_widget(Label(text="Remplacer toutes les données\npar la dernière sauvegarde ?"))
+        pop = Popup(title="Confirmation", content=content, size_hint=(.88, .35))
+        buttons = BoxLayout(size_hint_y=None, height=dp(42), spacing=dp(8))
+        yes = Button(text="Restaurer")
+        no = Button(text="Annuler")
+
+        def restore(*_):
+            pop.dismiss()
+            try:
+                import_backup(self.db, str(path))
+            except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                self.popup_message("Restauration impossible", str(exc))
+                return
+            self.refresh_people_filter()
+            self.refresh_events()
+
+        yes.bind(on_release=restore)
+        no.bind(on_release=pop.dismiss)
+        buttons.add_widget(yes)
+        buttons.add_widget(no)
+        content.add_widget(buttons)
+        pop.open()
 
     def make_pdf(self):
         path = str(Path(self.user_data_dir) / "planning_notre_agenda.pdf")
